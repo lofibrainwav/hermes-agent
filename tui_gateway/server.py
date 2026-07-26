@@ -309,7 +309,13 @@ _detached_ws_transport = _DropTransport()
 class _SlashWorker:
     """Persistent HermesCLI subprocess for slash commands."""
 
-    def __init__(self, session_key: str, model: str, profile_home: str | None = None):
+    def __init__(
+        self,
+        session_key: str,
+        model: str,
+        profile_home: str | None = None,
+        attestation_env: dict[str, str] | None = None,
+    ):
         self._lock = threading.Lock()
         self._seq = 0
         self.stderr_tail: list[str] = []
@@ -331,6 +337,8 @@ class _SlashWorker:
         # slash_worker runs the Hermes agent → needs provider credentials.
         # Tier-1 secrets (gateway/GitHub/infra) are still stripped (#29157).
         env = hermes_subprocess_env(inherit_credentials=True)
+        if attestation_env:
+            env.update(attestation_env)
         if profile_home:
             # Global-remote / multi-profile sessions: the worker must resolve
             # config/skills/state against the session's profile home, not the
@@ -760,6 +768,24 @@ def _teardown_session(session: dict | None, *, end_reason: str = "tui_close") ->
             agent.close()
     except Exception:
         pass
+    # 런처 proof는 worker보다 오래 남아 다음 session에서 재사용되면 안 된다.
+    # _finalize_session이 worker를 먼저 닫은 뒤이므로 identity/socket 정리가 안전하다.
+    attestation_server = session.pop("attestation_server", None)
+    if attestation_server is not None:
+        try:
+            attestation_server.shutdown()
+            attestation_server.server_close()
+        except Exception:
+            logger.warning("failed to close session attestation server", exc_info=True)
+    attestation = session.get("attestation")
+    if isinstance(attestation, dict):
+        for key in ("identity_file", "socket_path"):
+            try:
+                proof_path = attestation.get(key)
+                if proof_path:
+                    Path(proof_path).unlink(missing_ok=True)
+            except OSError:
+                logger.warning("failed to remove session attestation artifact", exc_info=True)
     # NOTE: the slash-worker is closed inside _finalize_session (the single
     # _finalized-guarded chokepoint that main folded it into), exactly once.
     # We deliberately do NOT re-close it here — _teardown_session's job beyond
@@ -1694,6 +1720,7 @@ def _start_agent_build(sid: str, session: dict) -> None:
             # Session DB row deferred to first run_conversation() call.
             # pending_title applied post-first-message (see cli.exec handler).
             current["agent"] = agent
+            _ensure_session_attestation(current, agent)
             # Baseline for the per-turn config sync; the profile home
             # override is still active here.
             current["config_model_seen"] = _config_model_target()
@@ -1703,6 +1730,7 @@ def _start_agent_build(sid: str, session: dict) -> None:
                     key,
                     getattr(agent, "model", _resolve_model()),
                     profile_home=current.get("profile_home"),
+                    attestation_env=current.get("attestation_env"),
                 )
                 _attach_worker(sid, current, worker)
             except Exception:
@@ -5242,6 +5270,55 @@ def _resolve_runtime_with_fallback(
         raise
 
 
+def _ensure_session_attestation(session: dict, agent) -> dict:
+    """Create launcher-owned identity state for one real TUI session."""
+    existing = session.get("attestation")
+    if isinstance(existing, dict) and existing.get("session_id"):
+        return existing
+
+    import os
+
+    from tui_gateway import session_attestation
+
+    repo_root = _session_cwd(session)
+    measured = session_attestation.measure_repository(repo_root)
+    requested_model = str(
+        getattr(agent, "model", "")
+        or (session.get("model_override") or {}).get("model")
+        or "unknown"
+    )
+    if os.path.isdir("/tmp"):
+        state_root = Path("/tmp")
+    else:
+        state_root = Path(repo_root) / ".session-attestation"
+    state_root.mkdir(parents=True, exist_ok=True)
+    socket_path = str(state_root / f"launcher-{uuid.uuid4().hex}.sock")
+    identity_path = str(state_root / f"identity-{uuid.uuid4().hex}.json")
+    launcher_server = session_attestation.start_attestation_server(socket_path)
+    record = session_attestation.create_session(
+        measured["repoRoot"],
+        measured["worktreeId"],
+        requested_model,
+        surface=_session_source(session),
+    )
+    identity = session_attestation.issue_identity(record["sessionId"])
+    session_attestation.write_identity_to_file(identity, identity_path)
+    attestation_env = session_attestation.child_session_env(
+        record["sessionId"], identity_path, socket_path
+    )
+    state = {
+        "session_id": record["sessionId"],
+        "identity_file": identity_path,
+        "socket_path": socket_path,
+        "requested_model": requested_model,
+        "key_id": session_attestation.get_key_id(),
+    }
+    session["attestation"] = state
+    session["attestation_env"] = attestation_env
+    session["attestation_server"] = launcher_server
+    return state
+
+
 def _make_agent(
     sid: str,
     key: str,
@@ -5483,6 +5560,7 @@ def _init_session(
             except Exception:
                 logger.debug("failed to persist resumed session cwd", exc_info=True)
     _register_session_cwd(_sessions[sid])
+    _ensure_session_attestation(_sessions[sid], agent)
     try:
         _attach_worker(
             sid,
@@ -5491,6 +5569,7 @@ def _init_session(
                 key,
                 getattr(agent, "model", _resolve_model()),
                 profile_home=_sessions[sid].get("profile_home"),
+                attestation_env=_sessions[sid].get("attestation_env"),
             ),
         )
     except Exception:

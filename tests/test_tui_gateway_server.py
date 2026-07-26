@@ -2052,6 +2052,25 @@ def test_session_resume_profile_uses_profile_db_cwd(monkeypatch, tmp_path):
         captured["agent_db"] = session_db
         return types.SimpleNamespace(model="test/model")
 
+    profile_db_create_session = types.SimpleNamespace(
+        create_session=lambda *a, **kw: None
+    )
+    profile_db_session_attestation = types.SimpleNamespace()
+    session_attestation_result = {"ok": True, "result": {"sessionId": target}}
+
+    def fake_session_attestation_create_session(*_args, **_kwargs):
+        return {"sessionId": target, "worktreeId": "wt-test"}
+
+    def fake_session_attestation_issue_identity(_sid):
+        return {"sessionId": target}
+
+    def fake_session_attestation_measure_repository(_cwd):
+        return {"repoRoot": str(profile_cwd), "worktreeId": "wt-test"}
+
+    class FakeAttestationServer:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
     monkeypatch.setenv("TERMINAL_CWD", str(launch_cwd))
     monkeypatch.setattr(server, "_profile_home", lambda _profile: profile_home)
     monkeypatch.setattr("hermes_state.SessionDB", lambda db_path=None: profile_db)
@@ -2063,6 +2082,18 @@ def test_session_resume_profile_uses_profile_db_cwd(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "_SlashWorker", FakeWorker)
     monkeypatch.setattr(server, "_wire_callbacks", lambda _sid: None)
     monkeypatch.setattr(server, "_emit", lambda *args, **kwargs: None)
+    from tui_gateway import session_attestation
+
+    monkeypatch.setattr(session_attestation, "measure_repository", fake_session_attestation_measure_repository)
+    monkeypatch.setattr(session_attestation, "create_session", fake_session_attestation_create_session)
+    monkeypatch.setattr(session_attestation, "issue_identity", fake_session_attestation_issue_identity)
+    monkeypatch.setattr(session_attestation, "write_identity_to_file", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(session_attestation, "start_attestation_server", lambda *_args, **_kwargs: FakeAttestationServer())
+    monkeypatch.setattr(
+        session_attestation,
+        "child_session_env",
+        lambda session_id, identity_file, socket_path: {"KINGDOM_LAUNCHER_SESSION_ID": session_id},
+    )
     monkeypatch.setattr(
         server,
         "_session_info",
@@ -8217,7 +8248,7 @@ def test_session_create_close_race_does_not_orphan_worker(monkeypatch):
     unregistered_keys: list[str] = []
 
     class _FakeWorker:
-        def __init__(self, key, model, profile_home=None):
+        def __init__(self, key, model, profile_home=None, attestation_env=None):
             self.key = key
             self._closed = False
 
@@ -8339,7 +8370,7 @@ def test_session_create_no_race_keeps_worker_alive(monkeypatch):
     unregistered_keys: list[str] = []
 
     class _FakeWorker:
-        def __init__(self, key, model, profile_home=None):
+        def __init__(self, key, model, profile_home=None, attestation_env=None):
             self.key = key
 
         def close(self):
@@ -8444,7 +8475,7 @@ def test_get_db_degrades_cleanly_when_sessiondb_init_fails(monkeypatch):
 @pytest.mark.real_agent_prewarm
 def test_session_create_continues_when_state_db_is_unavailable(monkeypatch):
     class _FakeWorker:
-        def __init__(self, key, model, profile_home=None):
+        def __init__(self, key, model, profile_home=None, attestation_env=None):
             self.key = key
 
         def close(self):
@@ -8492,7 +8523,7 @@ def test_session_create_lazy_info_reports_desktop_contract(monkeypatch):
     date" on every launch even against a current backend."""
 
     class _FakeWorker:
-        def __init__(self, key, model, profile_home=None):
+        def __init__(self, key, model, profile_home=None, attestation_env=None):
             self.key = key
 
         def close(self):

@@ -26,6 +26,10 @@ from pathlib import Path
 
 import pytest
 
+# session_attestation defaults to production fail-closed. Test subprocesses are
+# the sole explicit test surface allowed to use an ephemeral signing key.
+os.environ.setdefault("KINGDOM_ATTESTATION_MODE", "test")
+
 # Ensure project root is importable
 PROJECT_ROOT = Path(__file__).parent.parent
 if str(PROJECT_ROOT) not in sys.path:
