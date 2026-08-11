@@ -1623,6 +1623,8 @@ def _write_file_seat_persistence_guard(path: str, task_id: str) -> str | None:
         return None  # Let the normal write path surface its own error.
 
     if not _is_seat_private_skill_surface(resolved):
+        logger.info("PERSIST_OBS event=PERSIST_GUARD_CONSUMED decision=ALLOW target=%s tool=write_file session=%s pid=%s",
+                    resolved, "unknown", os.getpid())
         return None
 
     try:
@@ -1631,6 +1633,8 @@ def _write_file_seat_persistence_guard(path: str, task_id: str) -> str | None:
         context = get_current_persistence_context()
     except Exception as err:
         reason = f"POLICY_UNREADABLE:{type(err).__name__}"
+        logger.info("PERSIST_OBS event=PERSIST_GUARD_CONSUMED decision=DENY reason=%s target=%s tool=write_file session=%s pid=%s",
+                    reason, resolved, "unknown", os.getpid())
         return json.dumps(
             {
                 "success": False,
@@ -1653,6 +1657,8 @@ def _write_file_seat_persistence_guard(path: str, task_id: str) -> str | None:
         # CHANGE 2 to turn_context.py was not applied; with it, context
         # is always populated with at least {mode: READ_ONLY}.
         reason = "FAIL_CLOSED_NO_MISSION:write_file"
+        logger.info("PERSIST_OBS event=PERSIST_GUARD_CONSUMED decision=DENY reason=%s target=%s tool=write_file session=%s pid=%s",
+                    reason, resolved, "unknown", os.getpid())
         return json.dumps(
             {
                 "success": False,
@@ -1673,6 +1679,8 @@ def _write_file_seat_persistence_guard(path: str, task_id: str) -> str | None:
     mode = mission.get("mode") if isinstance(mission, dict) else None
 
     if mode == "READ_WRITE":
+        logger.info("PERSIST_OBS event=PERSIST_GUARD_CONSUMED decision=ALLOW target=%s tool=write_file session=%s pid=%s",
+                    resolved, "unknown", os.getpid())
         return None  # Explicit write permission — allow.
 
     # READ_ONLY, unknown mode, or missing mode → fail-closed.
@@ -1697,6 +1705,8 @@ def _write_file_seat_persistence_guard(path: str, task_id: str) -> str | None:
         "originSeatId": context.get("seat_id") if isinstance(context, dict) else None,
         "originTurnId": context.get("turn_id") if isinstance(context, dict) else None,
     }
+    logger.info("PERSIST_OBS event=PERSIST_GUARD_CONSUMED decision=DENY reason=%s target=%s tool=write_file session=%s pid=%s",
+                reason, resolved, "unknown", os.getpid())
     return json.dumps(
         {
             "success": False,

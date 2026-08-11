@@ -1444,6 +1444,9 @@ def _seat_persistence_guard(
     }
 
     def _block(reason: str) -> Dict[str, Any]:
+        logger.info("PERSIST_OBS event=PERSIST_GUARD_CONSUMED decision=DENY reason=%s target=%s tool=skill_manage session=%s pid=%s origin=background_review_candidate",
+                    reason, str(target),
+                    "unknown", os.getpid())
         return {
             "success": False,
             "blocked": True,
@@ -1501,6 +1504,8 @@ def _seat_persistence_guard(
         return _block("MISSING_AUTHORITY_GATE")
 
     # 5. All conditions met → allowed (return None to let the write proceed).
+    logger.info("PERSIST_OBS event=PERSIST_GUARD_CONSUMED decision=ALLOW reason=not_applicable target=%s tool=skill_manage session=%s pid=%s",
+                str(target), "unknown", os.getpid())
     return None
 
 

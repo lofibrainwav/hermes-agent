@@ -1053,6 +1053,8 @@ def spawn_background_review_thread(
     _ro_prefix = ""
     if review_skills:
         _ro_prefix = _read_only_skill_prompt_prefix()
+        logger.info("PERSIST_OBS event=REVIEW_SKILLS_REQUESTED parent_session=%s pid=%s",
+                    getattr(agent, 'session_id', 'unknown'), os.getpid())
 
     # Pick the right prompt based on which triggers fired.  Allow per-agent
     # override (the prompts moved to module-level constants but old code paths
