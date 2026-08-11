@@ -1348,6 +1348,29 @@ def _skill_persist_target(name: str, category: str, file_path: str) -> Path:
     return skill_dir / "SKILL.md"
 
 
+def _is_seat_private_skill_surface(target: Path) -> bool:
+    """True when *target* is inside the seat's own ``~/.hermes/skills/`` tree.
+
+    Seat-private surfaces (``SKILL.md``, ``references/``) must route through
+    the promotion gate even under READ_WRITE, so the whole kingdom learns.
+    A shared-surface skill (e.g. under a kingdom shared capability root that
+    is NOT the seat's ``~/.hermes/skills/``) is NOT seat-private.
+    """
+    try:
+        skills_root = _skills_dir().resolve()
+    except Exception:
+        return True  # fail-closed: treat as seat-private if we can't tell
+    try:
+        resolved = Path(target).resolve()
+    except Exception:
+        return True
+    try:
+        resolved.relative_to(skills_root)
+    except ValueError:
+        return False  # not under seat-private root → shared surface
+    return True
+
+
 def _seat_persistence_guard(
     action: str,
     name: str,
@@ -1358,7 +1381,24 @@ def _seat_persistence_guard(
     file_content: str = None,
     new_string: str = None,
 ) -> Optional[Dict[str, Any]]:
-    """관리 READ_ONLY 좌석의 self-improvement를 후보로 전환한다."""
+    """관리 READ_ONLY 좌석의 self-improvement를 후보로 전환한다.
+
+    Matches the kingdom ``assertPersistAllowed`` contract
+    (kingdom/agent/core/contracts/index.js):
+
+    1. READ_ONLY → ALL persist blocked (private AND shared).
+    2. READ_WRITE + seat-private surface → blocked (must use shared route).
+    3. READ_WRITE + shared surface + no candidate → allowed (direct persist).
+    4. READ_WRITE + candidate where originMissionId === mission.id →
+       blocked (SAME_MISSION_SELF_ELEVATION).
+    5. READ_WRITE + candidate where originSeatId === seat_id →
+       blocked (SAME_SEAT_SELF_ELEVATION).
+    6. READ_WRITE + candidate, no admission (state != 'ADMITTED') →
+       blocked (MISSING_NEW_ADMISSION).
+    7. READ_WRITE + candidate, no authority.gate →
+       blocked (MISSING_AUTHORITY_GATE).
+    8. All conditions met → allowed (NEW_MISSION_ADMISSION_AUTHORITY_ALL_PRESENT).
+    """
     if action not in {"create", "edit", "patch", "delete", "write_file", "remove_file"}:
         return None
     try:
@@ -1384,8 +1424,9 @@ def _seat_persistence_guard(
 
     mission = context.get("mission") if isinstance(context, dict) else None
     mode = mission.get("mode") if isinstance(mission, dict) else None
+    seat_id = context.get("seat_id")
     target = _skill_persist_target(name, category, file_path)
-    patch = new_string if action == "patch" else (
+    patch_text = new_string if action == "patch" else (
         file_content if file_content is not None else content
     )
     candidate = {
@@ -1396,26 +1437,71 @@ def _seat_persistence_guard(
         "nextSurface": "bb_shared_memory",
         "scope": "kingdom_shared",
         "target": str(target),
-        "patch": patch,
+        "patch": patch_text,
         "originMissionId": mission.get("id") if isinstance(mission, dict) else None,
-        "originSeatId": context.get("seat_id"),
+        "originSeatId": seat_id,
         "originTurnId": context.get("turn_id"),
     }
+
+    def _block(reason: str) -> Dict[str, Any]:
+        return {
+            "success": False,
+            "blocked": True,
+            "reason": reason,
+            "error": reason,
+            "candidate": candidate,
+            "nextSurface": candidate["nextSurface"],
+            "route": candidate["route"],
+        }
+
+    # 1. Unknown mode → fail-closed.
     if mode not in {"READ_ONLY", "READ_WRITE"}:
-        reason = f"FAIL_CLOSED_UNKNOWN_MODE:{mode if mode is not None else 'missing'}"
-    elif mode == "READ_ONLY":
-        reason = "READ_ONLY_NO_PERSIST:skill_patch"
-    else:
-        reason = "SEAT_PRIVATE_SURFACE_USE_SHARED_ROUTE"
-    return {
-        "success": False,
-        "blocked": True,
-        "reason": reason,
-        "error": reason,
-        "candidate": candidate,
-        "nextSurface": candidate["nextSurface"],
-        "route": candidate["route"],
-    }
+        return _block(f"FAIL_CLOSED_UNKNOWN_MODE:{mode if mode is not None else 'missing'}")
+
+    # 2. READ_ONLY → ALL persist blocked (private AND shared).
+    if mode == "READ_ONLY":
+        return _block("READ_ONLY_NO_PERSIST:skill_patch")
+
+    # 3. READ_WRITE + seat-private surface → blocked (must use shared route).
+    if _is_seat_private_skill_surface(target):
+        return _block("SEAT_PRIVATE_SURFACE_USE_SHARED_ROUTE")
+
+    # 4. READ_WRITE + shared surface — apply assertPersistAllowed candidate checks.
+    # In the kingdom contract, ``candidate`` is an external artifact from a prior
+    # mission/turn. If the mission dict has no explicit ``candidate`` field, this
+    # is a *direct persist* (READ_WRITE_DIRECT_PERSIST) — allowed without further
+    # checks. If the mission carries an explicit candidate (e.g. a mid-mission
+    # re-escalation where the prior READ_ONLY mission recorded its origin), the
+    # full same-mission / same-seat / admission / authority gate applies.
+    external_candidate = mission.get("candidate") if isinstance(mission, dict) else None
+    if not external_candidate or not isinstance(external_candidate, dict):
+        # READ_WRITE + shared surface + no external candidate → direct persist.
+        return None
+
+    mission_id = mission.get("id") if isinstance(mission, dict) else None
+    admission = mission.get("admission") if isinstance(mission, dict) else None
+    authority = mission.get("authority") if isinstance(mission, dict) else None
+
+    # 4a. Same-mission self-elevation → blocked.
+    ext_origin_mission = external_candidate.get("originMissionId")
+    if ext_origin_mission and mission_id and ext_origin_mission == mission_id:
+        return _block("SAME_MISSION_SELF_ELEVATION")
+
+    # 4b. Same-seat self-elevation → blocked.
+    ext_origin_seat = external_candidate.get("originSeatId")
+    if ext_origin_seat and seat_id and ext_origin_seat == seat_id:
+        return _block("SAME_SEAT_SELF_ELEVATION")
+
+    # 4c. Missing admission → blocked.
+    if not admission or not isinstance(admission, dict) or admission.get("state") != "ADMITTED":
+        return _block("MISSING_NEW_ADMISSION")
+
+    # 4d. Missing authority gate → blocked.
+    if not authority or not isinstance(authority, dict) or not authority.get("gate"):
+        return _block("MISSING_AUTHORITY_GATE")
+
+    # 5. All conditions met → allowed (return None to let the write proceed).
+    return None
 
 
 def skill_manage(

@@ -1569,6 +1569,148 @@ def _mark_verification_stale(
         logger.debug("verification stale marker failed", exc_info=True)
 
 
+def _is_seat_private_skill_surface(resolved_path_str: str) -> bool:
+    """Return True if *resolved_path_str* targets a seat-private skill surface.
+
+    Seat-private surfaces are the files the kingdom contract marks as
+    ``isSeatPrivateSurface``: a skill's ``SKILL.md`` or anything under its
+    ``references/`` directory. Writes to these from a READ_ONLY mission
+    must be routed through the shared promotion gate instead of persisted
+    directly.
+
+    Matches ``~/.hermes/skills/<name>/SKILL.md`` and
+    ``~/.hermes/skills/<name>/references/<...>`` for the active profile's
+    skills directory.
+    """
+    try:
+        from hermes_constants import get_hermes_home
+
+        skills_root = get_hermes_home() / "skills"
+    except Exception:
+        return False
+    try:
+        resolved = Path(resolved_path_str).resolve()
+    except Exception:
+        return False
+    try:
+        relative = resolved.relative_to(skills_root.resolve())
+    except ValueError:
+        return False
+    parts = relative.parts
+    # ~/.hermes/skills/<name>/SKILL.md
+    if len(parts) >= 2 and parts[-1] == "SKILL.md":
+        return True
+    # ~/.hermes/skills/<name>/references/...
+    if len(parts) >= 2 and "references" in parts:
+        return True
+    return False
+
+
+def _write_file_seat_persistence_guard(path: str, task_id: str) -> str | None:
+    """Block writes to seat-private skill surfaces under a READ_ONLY mission.
+
+    Mirrors ``_seat_persistence_guard`` from skill_manager_tool.py but
+    adapted for the generic ``write_file`` path: the guard fires only when
+    the resolved target is inside ``~/.hermes/skills/`` (SKILL.md or
+    references/). All other writes pass through unaffected.
+
+    Returns ``None`` when the write is allowed (or not a seat-private
+    surface), or a JSON error string when the write must be blocked.
+    """
+    try:
+        resolved = str(_resolve_path_for_task(path, task_id))
+    except Exception:
+        return None  # Let the normal write path surface its own error.
+
+    if not _is_seat_private_skill_surface(resolved):
+        return None
+
+    try:
+        from tools.skill_provenance import get_current_persistence_context
+
+        context = get_current_persistence_context()
+    except Exception as err:
+        reason = f"POLICY_UNREADABLE:{type(err).__name__}"
+        return json.dumps(
+            {
+                "success": False,
+                "blocked": True,
+                "reason": reason,
+                "error": reason,
+                "nextSurface": "bb_shared_memory",
+                "route": [
+                    "bb_shared_memory",
+                    "promotion_gate",
+                    "kingdom_shared_capability",
+                ],
+            },
+            ensure_ascii=False,
+        )
+
+    if not context:
+        # No mission policy bound — fail-closed to READ_ONLY per kingdom
+        # contract (missing = READ_ONLY). This path is reached only when
+        # CHANGE 2 to turn_context.py was not applied; with it, context
+        # is always populated with at least {mode: READ_ONLY}.
+        reason = "FAIL_CLOSED_NO_MISSION:write_file"
+        return json.dumps(
+            {
+                "success": False,
+                "blocked": True,
+                "reason": reason,
+                "error": reason,
+                "nextSurface": "bb_shared_memory",
+                "route": [
+                    "bb_shared_memory",
+                    "promotion_gate",
+                    "kingdom_shared_capability",
+                ],
+            },
+            ensure_ascii=False,
+        )
+
+    mission = context.get("mission") if isinstance(context, dict) else None
+    mode = mission.get("mode") if isinstance(mission, dict) else None
+
+    if mode == "READ_WRITE":
+        return None  # Explicit write permission — allow.
+
+    # READ_ONLY, unknown mode, or missing mode → fail-closed.
+    if mode == "READ_ONLY":
+        reason = "READ_ONLY_NO_PERSIST:write_file"
+    else:
+        reason = f"FAIL_CLOSED_UNKNOWN_MODE:{mode if mode is not None else 'missing'}"
+
+    candidate = {
+        "kind": "SKILL_PATCH_CANDIDATE",
+        "persisted": False,
+        "lifecycleState": "CANDIDATE",
+        "route": [
+            "bb_shared_memory",
+            "promotion_gate",
+            "kingdom_shared_capability",
+        ],
+        "nextSurface": "bb_shared_memory",
+        "scope": "kingdom_shared",
+        "target": resolved,
+        "originMissionId": mission.get("id") if isinstance(mission, dict) else None,
+        "originSeatId": context.get("seat_id") if isinstance(context, dict) else None,
+        "originTurnId": context.get("turn_id") if isinstance(context, dict) else None,
+    }
+    return json.dumps(
+        {
+            "success": False,
+            "blocked": True,
+            "reason": reason,
+            "error": reason,
+            "candidate": candidate,
+            "nextSurface": candidate["nextSurface"],
+            "route": candidate["route"],
+        },
+        ensure_ascii=False,
+    )
+
+
 def write_file_tool(path: str, content: str, task_id: str = "default",
                     cross_profile: bool = False,
                     session_id: str | None = None) -> str:
@@ -1587,6 +1729,13 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
         cross_warning = _check_cross_profile_path(path, task_id)
         if cross_warning:
             return tool_error(cross_warning)
+    # Seat-private surface guard: block writes to ~/.hermes/skills/*/SKILL.md
+    # or ~/.hermes/skills/*/references/* under a READ_ONLY (or missing)
+    # persistence mission. Routes the write to the shared promotion gate
+    # instead of persisting directly (kingdom fail-closed contract).
+    seat_guard = _write_file_seat_persistence_guard(path, task_id)
+    if seat_guard is not None:
+        return seat_guard
     if _is_internal_file_tool_content(content):
         return tool_error(
             "Refusing to write internal read_file display text as file content. "

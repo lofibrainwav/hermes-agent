@@ -366,7 +366,9 @@ def build_turn_context(
     # Bind the skill write-origin ContextVar for this thread.
     set_current_write_origin(getattr(agent, "_memory_write_origin", "assistant_tool"))
     # 관리 좌석의 self-improvement 영속화는 tool dispatcher에서 fail-closed로
-    # 판정한다. 일반 Hermes 실행에는 정책 문맥을 만들지 않아 기존 동작을 보존한다.
+    # 판정한다. _persistence_mission이 명시되지 않은 일반 Hermes 실행도
+    # kingdom의 fail-closed 계약에 따라 {mode: READ_ONLY}로 기본 설정한다.
+    # 이렇게 하면 guard가 mission 누락을 bypass하지 않고 READ_ONLY로 판정한다.
     if hasattr(agent, "_persistence_mission"):
         from tools.skill_provenance import set_current_persistence_context
 
@@ -376,9 +378,19 @@ def build_turn_context(
             turn_id=getattr(agent, "_persistence_turn_id", None),
         )
     else:
-        from tools.skill_provenance import clear_current_persistence_context
+        # missing = READ_ONLY (kingdom fail-closed contract). Without this
+        # default, a normal Hermes session has no persistence context, so
+        # _seat_persistence_guard / _write_file_seat_persistence_guard would
+        # bypass entirely. Defaulting to READ_ONLY makes the guard active
+        # for all sessions, blocking seat-private skill surface writes
+        # unless an explicit READ_WRITE mission is declared.
+        from tools.skill_provenance import set_current_persistence_context
 
-        clear_current_persistence_context()
+        set_current_persistence_context(
+            mission={"mode": "READ_ONLY"},
+            seat_id=None,
+            turn_id=None,
+        )
 
     # Restore the primary runtime if the previous turn activated fallback.
     agent._restore_primary_runtime()

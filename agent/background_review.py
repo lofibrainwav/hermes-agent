@@ -959,6 +959,79 @@ def _run_review_in_thread(
             pass
 
 
+def _read_only_skill_prompt_prefix() -> str:
+    """Defense-in-depth prompt prefix for READ_ONLY mission mode.
+
+    The PRIMARY enforcement is the mechanical guard in
+    ``tools/file_tools.py`` / ``tools/skill_manager_tool.py`` that hard-blocks
+    ``skill_manage`` and ``write_file`` to skill surfaces when
+    ``mission.mode`` is READ_ONLY (or unknown — fail-closed). This prefix is
+    NOT the authority boundary; it only steers the LLM so it does not waste
+    review cycles attempting writes the guard will reject.
+
+    Reads ``mission.mode`` via ``get_current_persistence_context()`` from
+    ``tools/skill_provenance.py``. When the mode is READ_ONLY, or the
+    persistence context is missing/None (which the mechanical guard treats as
+    fail-closed READ_ONLY), returns a prefix instructing the LLM to return
+    improvement suggestions as ``SKILL_PATCH_CANDIDATE`` text only — never call
+    ``skill_manage`` or ``write_file`` against skill surfaces. Improvements
+    should follow the LEARNING_ROUTE:
+    ``bb_shared_memory → promotion_gate → kingdom_shared_capability``.
+
+    Returns ``""`` when the mission mode is explicitly ``READ_WRITE`` (the
+    only state that permits skill persistence from a management seat), so the
+    existing prompt body is used unchanged.
+    """
+    try:
+        from tools.skill_provenance import get_current_persistence_context
+        context = get_current_persistence_context()
+    except Exception:
+        # Cannot read the policy → treat as READ_ONLY (fail-closed), matching
+        # the mechanical guard's POLICY_UNREADABLE branch.
+        context = None
+
+    mission = context.get("mission") if isinstance(context, dict) else None
+    mode = mission.get("mode") if isinstance(mission, dict) else None
+
+    # READ_WRITE is the only mode that permits skill persistence from a
+    # management seat; leave the prompt unchanged in that case.
+    if mode == "READ_WRITE":
+        return ""
+
+    # READ_ONLY or unknown/missing mode → fail-closed. Inject the restriction
+    # prefix so the LLM does not attempt writes the guard will reject.
+    reason_hint = (
+        "READ_ONLY_NO_PERSIST:skill_patch"
+        if mode == "READ_ONLY"
+        else f"FAIL_CLOSED_UNKNOWN_MODE:{mode if mode is not None else 'missing'}"
+    )
+    return (
+        "MISSION MODE RESTRICTION (defense in depth — the mechanical guard in "
+        "file_tools.py is the primary enforcement; this prompt prefix is NOT "
+        "the authority boundary):\\n"
+        f"Current mission.mode is {mode!r} ({reason_hint}). You are operating "
+        "under a READ_ONLY (or fail-closed unknown-mode) mission.\\n\\n"
+        "DO NOT attempt skill_manage (create/edit/patch/delete/write_file/"
+        "remove_file) or write_file against any skill surface. The mechanical "
+        "guard will hard-block every such call. Wasting a review pass on "
+        "attempts the guard rejects is a missed learning opportunity.\\n\\n"
+        "Instead, return every improvement suggestion as a "
+        "SKILL_PATCH_CANDIDATE text block in your reply. For each candidate:\\n"
+        "  • target: the skill name (and file_path if applicable)\\n"
+        "  • kind: patch | write_file | create | edit\\n"
+        "  • old_string / new_string  (for patch) OR file_path / file_content "
+        "(for write_file) OR full SKILL.md content (for create/edit)\\n"
+        "  • rationale: one sentence on why this improvement is worth landing\\n\\n"
+        "These candidates are NOT persisted to skill surfaces. They flow "
+        "through the LEARNING_ROUTE: "
+        "bb_shared_memory → promotion_gate → kingdom_shared_capability. A "
+        "later READ_WRITE mission (or the background curator) will land them.\\n\\n"
+        "Everything else in the review instructions below still applies — "
+        "memory writes are unaffected by this restriction. Only skill-surface "
+        "persistence is constrained.\\n\\n"
+    )
+
+
 def spawn_background_review_thread(
     agent: Any,
     messages_snapshot: List[Dict],
@@ -971,6 +1044,16 @@ def spawn_background_review_thread(
     owns the actual ``threading.Thread`` construction so test-level patches
     of ``run_agent.threading.Thread`` keep working.
     """
+    # Defense in depth: when the current mission mode is READ_ONLY (or
+    # fail-closed unknown), prepend a restriction prefix to any prompt that
+    # contains skill-surface instructions. The mechanical guard in
+    # tools/file_tools.py is the primary enforcement; this prefix only steers
+    # the LLM so it returns SKILL_PATCH_CANDIDATE text instead of attempting
+    # writes the guard will reject. See _read_only_skill_prompt_prefix().
+    _ro_prefix = ""
+    if review_skills:
+        _ro_prefix = _read_only_skill_prompt_prefix()
+
     # Pick the right prompt based on which triggers fired.  Allow per-agent
     # override (the prompts moved to module-level constants but old code paths
     # that set agent._MEMORY_REVIEW_PROMPT etc. directly keep working).
@@ -980,6 +1063,9 @@ def spawn_background_review_thread(
         prompt = getattr(agent, "_MEMORY_REVIEW_PROMPT", _MEMORY_REVIEW_PROMPT)
     else:
         prompt = getattr(agent, "_SKILL_REVIEW_PROMPT", _SKILL_REVIEW_PROMPT)
+
+    if _ro_prefix:
+        prompt = _ro_prefix + prompt
 
     def _target() -> None:
         _run_review_in_thread(agent, messages_snapshot, prompt)
