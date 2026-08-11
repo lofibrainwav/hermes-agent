@@ -728,6 +728,12 @@ def _run_review_in_thread(
             )
             review_agent._memory_write_origin = "background_review"
             review_agent._memory_write_context = "background_review"
+            # 부모 좌석의 mission은 post-mission review fork에도 그대로 이어진다.
+            # 이 값이 없거나 mode가 불명확하면 skill dispatcher가 fail-closed한다.
+            if hasattr(agent, "_persistence_mission"):
+                review_agent._persistence_mission = getattr(agent, "_persistence_mission")
+                review_agent._persistence_seat_id = getattr(agent, "_persistence_seat_id", None)
+                review_agent._persistence_turn_id = getattr(agent, "_persistence_turn_id", None)
             # The review fork pins the parent's cached system prompt and keeps
             # ``tools[]`` byte-identical to the parent so its outbound request
             # hits the same provider cache prefix (see the toolset-parity note

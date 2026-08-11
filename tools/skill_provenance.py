@@ -39,6 +39,13 @@ _write_origin: contextvars.ContextVar[str] = contextvars.ContextVar(
     default="foreground",
 )
 
+# 좌석 정책이 명시된 실행만 이 문맥을 가진다. 일반 Hermes 사용자는 기존 동작을
+# 유지하고, 관리 좌석은 mode 누락까지 READ_ONLY로 fail-closed 처리한다.
+_persistence_context: contextvars.ContextVar[object] = contextvars.ContextVar(
+    "skill_persistence_context",
+    default=None,
+)
+
 # The sentinel value the background review fork uses; mirrors
 # run_agent.py's AIAgent._memory_write_origin override in
 # _spawn_background_review().
@@ -76,3 +83,29 @@ def is_background_review() -> bool:
     """Convenience: True iff the current write origin is the background
     review fork."""
     return get_current_write_origin() == BACKGROUND_REVIEW
+
+
+def set_current_persistence_context(
+    *, mission=None, seat_id: str = None, turn_id: str = None
+) -> contextvars.Token:
+    """현재 tool 실행을 좌석의 영속화 정책에 연결한다."""
+    return _persistence_context.set({
+        "mission": mission,
+        "seat_id": seat_id,
+        "turn_id": turn_id,
+    })
+
+
+def reset_current_persistence_context(token: contextvars.Token) -> None:
+    """테스트 또는 격리 실행 뒤 이전 좌석 정책 문맥을 복원한다."""
+    _persistence_context.reset(token)
+
+
+def clear_current_persistence_context() -> None:
+    """관리 좌석이 아닌 새 turn에서 이전 thread-local 정책을 제거한다."""
+    _persistence_context.set(None)
+
+
+def get_current_persistence_context():
+    """현재 관리 좌석의 영속화 정책 문맥을 반환한다."""
+    return _persistence_context.get()

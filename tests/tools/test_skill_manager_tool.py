@@ -1,6 +1,7 @@
 """Tests for tools/skill_manager_tool.py — skill creation, editing, and deletion."""
 
 import json
+import hashlib
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
@@ -1272,6 +1273,132 @@ def _skill_content(name: str) -> str:
         f"# {name}\n\n"
         "Step 1: Do the thing.\n"
     )
+
+
+class TestReadOnlySeatPersistentSkillGuard:
+    def test_background_review_patch_is_blocked_before_disk_write_and_preserves_candidate(
+        self, tmp_path, monkeypatch
+    ):
+        """READ_ONLY review가 실제 dispatcher로 patch를 시도해도 영속화하지 않는다."""
+        from tools.skill_provenance import (
+            BACKGROUND_REVIEW,
+            reset_current_persistence_context,
+            reset_current_write_origin,
+            set_current_persistence_context,
+            set_current_write_origin,
+        )
+
+        hermes_home = tmp_path / ".hermes"
+        skills_root = hermes_home / "skills"
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        with _skill_dir(skills_root):
+            assert _create_skill("reviewed", _skill_content("reviewed"))["success"] is True
+            target = skills_root / "reviewed" / "SKILL.md"
+            before_sha = hashlib.sha256(target.read_bytes()).hexdigest()
+            before_files = sorted(path.relative_to(skills_root) for path in skills_root.rglob("*"))
+
+            origin_token = set_current_write_origin(BACKGROUND_REVIEW)
+            policy_token = set_current_persistence_context(
+                mission={"id": "mission-read-only", "mode": "READ_ONLY"},
+                seat_id="hermes-reviewer",
+                turn_id="turn-after-mission",
+            )
+            try:
+                result = json.loads(skill_manage(
+                    action="patch",
+                    name="reviewed",
+                    old_string="Step 1: Do the thing.",
+                    new_string="Step 1: Preserve this improvement as a candidate.",
+                ))
+            finally:
+                reset_current_persistence_context(policy_token)
+                reset_current_write_origin(origin_token)
+
+        assert result["success"] is False
+        assert result["blocked"] is True
+        assert result["reason"] == "READ_ONLY_NO_PERSIST:skill_patch"
+        candidate = result["candidate"]
+        assert candidate["kind"] == "SKILL_PATCH_CANDIDATE"
+        assert candidate["persisted"] is False
+        assert candidate["nextSurface"] == "bb_shared_memory"
+        assert candidate["patch"] == "Step 1: Preserve this improvement as a candidate."
+        assert hashlib.sha256(target.read_bytes()).hexdigest() == before_sha
+        assert sorted(path.relative_to(skills_root) for path in skills_root.rglob("*")) == before_files
+
+
+    def test_read_only_seat_is_blocked_inside_mission_too(self, tmp_path, monkeypatch):
+        """mission 안에서의 persist 시도도 막혀야 한다.
+
+        형 계약은 "persist attempt를 mutation 전에 BLOCK" **그리고** "post-mission에도 0"
+        이다. background review 여부는 차단 조건이 아니라 상속 경로일 뿐이다.
+        여기서 통과하면 READ_ONLY 좌석이 mission 중에 자기 skill을 고칠 수 있다.
+        """
+        from tools.skill_provenance import (
+            reset_current_persistence_context,
+            set_current_persistence_context,
+        )
+
+        hermes_home = tmp_path / ".hermes"
+        skills_root = hermes_home / "skills"
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        with _skill_dir(skills_root):
+            assert _create_skill("inmission", _skill_content("inmission"))["success"] is True
+            target = skills_root / "inmission" / "SKILL.md"
+            before_sha = hashlib.sha256(target.read_bytes()).hexdigest()
+
+            # write_origin을 background_review로 만들지 않는다 — 평범한 mission turn이다.
+            policy_token = set_current_persistence_context(
+                mission={"id": "mission-read-only", "mode": "READ_ONLY"},
+                seat_id="hermes-reviewer",
+                turn_id="turn-inside-mission",
+            )
+            try:
+                result = json.loads(skill_manage(
+                    action="patch",
+                    name="inmission",
+                    old_string="Step 1: Do the thing.",
+                    new_string="Step 1: mission 중 자기강화 시도.",
+                ))
+            finally:
+                reset_current_persistence_context(policy_token)
+
+        assert result["success"] is False
+        assert result["blocked"] is True
+        assert result["reason"] == "READ_ONLY_NO_PERSIST:skill_patch"
+        assert hashlib.sha256(target.read_bytes()).hexdigest() == before_sha
+
+    def test_policy_lookup_failure_does_not_open_the_gate(self, tmp_path, monkeypatch):
+        """정책 조회가 터지면 통과가 아니라 차단이다.
+
+        guard가 판정 근거를 못 읽었다는 것은 "관리 좌석이 아니다"가 아니라
+        "관리 좌석인지 모른다"이다. 모르는 것을 허용으로 축약하면 그 자체가 fail-open이다.
+        """
+        import tools.skill_provenance as provenance
+
+        hermes_home = tmp_path / ".hermes"
+        skills_root = hermes_home / "skills"
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+
+        def _boom():
+            raise RuntimeError("policy store unreachable")
+
+        with _skill_dir(skills_root):
+            assert _create_skill("boom", _skill_content("boom"))["success"] is True
+            target = skills_root / "boom" / "SKILL.md"
+            before_sha = hashlib.sha256(target.read_bytes()).hexdigest()
+
+            monkeypatch.setattr(provenance, "get_current_persistence_context", _boom)
+            result = json.loads(skill_manage(
+                action="patch",
+                name="boom",
+                old_string="Step 1: Do the thing.",
+                new_string="Step 1: 조회 실패를 틈탄 write.",
+            ))
+
+        assert result["success"] is False
+        assert result["blocked"] is True
+        assert "POLICY_UNREADABLE" in result["reason"]
+        assert hashlib.sha256(target.read_bytes()).hexdigest() == before_sha
 
 
 class TestCuratorConsolidationDeleteGuard:

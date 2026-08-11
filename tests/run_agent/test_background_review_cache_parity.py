@@ -152,6 +152,37 @@ def test_review_fork_inherits_parent_cached_system_prompt():
     )
 
 
+def test_review_fork_inherits_managed_seat_persistence_context():
+    """mission 종료 뒤 review도 부모 READ_ONLY 좌석 정책을 잃지 않는다."""
+    import run_agent
+
+    agent = _make_agent_stub(run_agent.AIAgent)
+    agent._persistence_mission = {"id": "mission-read-only", "mode": "READ_ONLY"}
+    agent._persistence_seat_id = "hermes-reviewer"
+    agent._persistence_turn_id = "turn-after-mission"
+    captured = {}
+    recorder = _make_recorder_class(
+        captured,
+        record_on_run=(
+            "_persistence_mission",
+            "_persistence_seat_id",
+            "_persistence_turn_id",
+        ),
+    )
+
+    with patch.object(run_agent, "AIAgent", recorder), \
+         patch("threading.Thread", _SyncThread):
+        agent._spawn_background_review(
+            messages_snapshot=[],
+            review_memory=False,
+            review_skills=True,
+        )
+
+    assert captured["_persistence_mission"] == agent._persistence_mission
+    assert captured["_persistence_seat_id"] == agent._persistence_seat_id
+    assert captured["_persistence_turn_id"] == agent._persistence_turn_id
+
+
 def test_review_fork_pins_session_start_and_session_id():
     """Defensive complement to cached-system-prompt inheritance.
 

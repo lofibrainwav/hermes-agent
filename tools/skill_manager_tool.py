@@ -1337,6 +1337,87 @@ def apply_skill_pending(payload: Dict[str, Any]) -> str:
         _skill_gate_bypass.reset(token)
 
 
+def _skill_persist_target(name: str, category: str, file_path: str) -> Path:
+    """영속화 후보가 가리키는 실제 skill 파일 경로를 읽기 전용으로 계산한다."""
+    existing = _find_skill(name)
+    skill_dir = existing["path"] if existing else _resolve_skill_dir(name, category)
+    if file_path:
+        target, _ = _resolve_skill_target(skill_dir, file_path)
+        if target is not None:
+            return target
+    return skill_dir / "SKILL.md"
+
+
+def _seat_persistence_guard(
+    action: str,
+    name: str,
+    *,
+    content: str = None,
+    category: str = None,
+    file_path: str = None,
+    file_content: str = None,
+    new_string: str = None,
+) -> Optional[Dict[str, Any]]:
+    """관리 READ_ONLY 좌석의 self-improvement를 후보로 전환한다."""
+    if action not in {"create", "edit", "patch", "delete", "write_file", "remove_file"}:
+        return None
+    try:
+        from tools.skill_provenance import get_current_persistence_context
+        context = get_current_persistence_context()
+    except Exception as err:
+        # 판정 근거를 못 읽은 것은 "관리 좌석이 아니다"가 아니라 "관리 좌석인지 모른다"이다.
+        # 모르는 것을 허용으로 축약하면 guard 자체가 조용히 사라진다.
+        reason = f"POLICY_UNREADABLE:{type(err).__name__}"
+        return {
+            "success": False,
+            "blocked": True,
+            "reason": reason,
+            "error": reason,
+            "nextSurface": "bb_shared_memory",
+            "route": ["bb_shared_memory", "promotion_gate", "kingdom_shared_capability"],
+        }
+    # 관리 좌석이 아니면 일반 Hermes 동작을 그대로 둔다 (기존 사용자 보존).
+    # 단 background review 여부는 차단 조건이 아니다 — 그건 상속 경로일 뿐이고,
+    # mission 안에서의 self-improvement 도 READ_ONLY 좌석에서는 똑같이 막아야 한다.
+    if not context:
+        return None
+
+    mission = context.get("mission") if isinstance(context, dict) else None
+    mode = mission.get("mode") if isinstance(mission, dict) else None
+    target = _skill_persist_target(name, category, file_path)
+    patch = new_string if action == "patch" else (
+        file_content if file_content is not None else content
+    )
+    candidate = {
+        "kind": "SKILL_PATCH_CANDIDATE",
+        "persisted": False,
+        "lifecycleState": "CANDIDATE",
+        "route": ["bb_shared_memory", "promotion_gate", "kingdom_shared_capability"],
+        "nextSurface": "bb_shared_memory",
+        "scope": "kingdom_shared",
+        "target": str(target),
+        "patch": patch,
+        "originMissionId": mission.get("id") if isinstance(mission, dict) else None,
+        "originSeatId": context.get("seat_id"),
+        "originTurnId": context.get("turn_id"),
+    }
+    if mode not in {"READ_ONLY", "READ_WRITE"}:
+        reason = f"FAIL_CLOSED_UNKNOWN_MODE:{mode if mode is not None else 'missing'}"
+    elif mode == "READ_ONLY":
+        reason = "READ_ONLY_NO_PERSIST:skill_patch"
+    else:
+        reason = "SEAT_PRIVATE_SURFACE_USE_SHARED_ROUTE"
+    return {
+        "success": False,
+        "blocked": True,
+        "reason": reason,
+        "error": reason,
+        "candidate": candidate,
+        "nextSurface": candidate["nextSurface"],
+        "route": candidate["route"],
+    }
+
+
 def skill_manage(
     action: str,
     name: str,
@@ -1354,6 +1435,13 @@ def skill_manage(
 
     Returns JSON string with results.
     """
+    seat_guard = _seat_persistence_guard(
+        action, name, content=content, category=category, file_path=file_path,
+        file_content=file_content, new_string=new_string,
+    )
+    if seat_guard is not None:
+        return json.dumps(seat_guard, ensure_ascii=False)
+
     preflight = _background_review_preflight(action, name)
     if preflight is not None:
         return json.dumps(preflight, ensure_ascii=False)

@@ -365,6 +365,20 @@ def build_turn_context(
 
     # Bind the skill write-origin ContextVar for this thread.
     set_current_write_origin(getattr(agent, "_memory_write_origin", "assistant_tool"))
+    # 관리 좌석의 self-improvement 영속화는 tool dispatcher에서 fail-closed로
+    # 판정한다. 일반 Hermes 실행에는 정책 문맥을 만들지 않아 기존 동작을 보존한다.
+    if hasattr(agent, "_persistence_mission"):
+        from tools.skill_provenance import set_current_persistence_context
+
+        set_current_persistence_context(
+            mission=getattr(agent, "_persistence_mission", None),
+            seat_id=getattr(agent, "_persistence_seat_id", None),
+            turn_id=getattr(agent, "_persistence_turn_id", None),
+        )
+    else:
+        from tools.skill_provenance import clear_current_persistence_context
+
+        clear_current_persistence_context()
 
     # Restore the primary runtime if the previous turn activated fallback.
     agent._restore_primary_runtime()
